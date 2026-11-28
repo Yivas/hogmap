@@ -199,6 +199,8 @@ impl HogMap {
         self.observations = None;
         self.scan_report = None;
         self.history = History::default();
+        // Another snapshot means another index: no click target or unfolded folder survives it.
+        self.clear_unfold();
         self.selected = None;
         self.pending_menu = None;
         self.export_preview = None;

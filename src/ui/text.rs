@@ -27,6 +27,9 @@ pub const GHOST_TOOLTIP: &str = "Ghost: not found in the latest scan; last known
 pub const WEAK_IDENTITY: &str =
     "Path comparison only: a file identity was unavailable, so this match is less reliable.";
 pub const STALE_TOOLTIP: &str = "Changed since the scan; Rescan to refresh.";
+pub const UNFOLD_LIMIT: &str =
+    "No more levels to unfold: this folder already holds the drawn depth limit.";
+pub const UNFOLD_NOTHING: &str = "Nothing new drawn inside: its cells would fall below the minimum area, it already shows everything it holds, or it holds nothing measurable.";
 pub const OPTIONS: &str = "Options…";
 pub const OPTIONS_SESSION: &str =
     "Changes apply immediately, for this session only. Area: 1–1,000,000 px²; header: 0–64 px.";
@@ -727,9 +730,21 @@ pub fn header(name: &str, size: &str) -> String {
 pub fn label(name: &str, size: &str) -> String {
     format!("{name}\n{size}")
 }
-pub fn tooltip(name: &str, size: &str, state: &str, metric: SizeMetric, directory: bool) -> String {
+pub fn tooltip(
+    name: &str,
+    size: &str,
+    state: &str,
+    metric: SizeMetric,
+    directory: bool,
+    unfolds: bool,
+) -> String {
     let mut text = format!("{name}\n{size} {}\n{state}", metric_bytes(metric));
     if directory {
+        // The drawn root opens on a double click but never unfolds, so the two lines are decided
+        // apart instead of by one flag.
+        if unfolds {
+            text.push_str("\nClick to unfold");
+        }
         text.push_str("\nDouble-click to open");
     }
     text

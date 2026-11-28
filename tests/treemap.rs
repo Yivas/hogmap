@@ -4,7 +4,7 @@ use std::f32::consts::PI;
 use hogmap::index::{EntryId, FileIdentity, Index, Kind, SizeMetric, Sizes, State};
 use hogmap::treemap::{
     Layout, LayoutError, LayoutParams, NodeRef, Placed, Rect, layout, layout_members_with_metric,
-    layout_with_metric,
+    layout_with_metric, layout_with_metric_unfolded,
 };
 
 fn params(min_pixel_area: f32, header_height: f32) -> LayoutParams {
@@ -1113,4 +1113,191 @@ fn equal_siblings_are_placed_as_squares_not_strips() {
             cell.rect.height
         );
     }
+}
+
+/// root / a / b / c / leaf, plus a sibling of `a` at the top level.
+struct Unfold {
+    index: Index,
+    root: EntryId,
+    a: EntryId,
+    b: EntryId,
+    c: EntryId,
+    sibling: EntryId,
+}
+
+fn unfold_fixture() -> Unfold {
+    let mut index = Index::new("Unfold fixture".into()).unwrap();
+    let root = index.root();
+    let a = insert_dir(&mut index, root, "a");
+    let b = insert_dir(&mut index, a, "b");
+    let c = insert_dir(&mut index, b, "c");
+    insert_file(&mut index, c, "leaf.bin", Some(9));
+    let sibling = insert_dir(&mut index, root, "sibling");
+    insert_file(&mut index, sibling, "other.bin", Some(9));
+    index.set_state(root, State::Complete).unwrap();
+    Unfold {
+        index,
+        root,
+        a,
+        b,
+        c,
+        sibling,
+    }
+}
+
+fn unfold_layout(
+    fixture: &Unfold,
+    max_depth: usize,
+    min_pixel_area: f32,
+    unfold: &[(EntryId, u8)],
+) -> Layout {
+    layout_with_metric_unfolded(
+        &fixture.index,
+        fixture.root,
+        Rect::new(0.0, 0.0, 1000.0, 1000.0),
+        LayoutParams {
+            min_pixel_area,
+            header_height: 16.0,
+            max_depth,
+        },
+        SizeMetric::Logical,
+        unfold,
+    )
+    .unwrap()
+}
+
+fn drawn(layout: &Layout, id: EntryId) -> bool {
+    layout
+        .placed
+        .iter()
+        .any(|cell| cell.node == NodeRef::Entry(id))
+}
+
+#[test]
+fn an_empty_chain_draws_exactly_what_the_depth_gives() {
+    let fixture = unfold_fixture();
+    let shallow = unfold_layout(&fixture, 1, 1.0, &[]);
+    assert!(drawn(&shallow, fixture.a));
+    assert!(drawn(&shallow, fixture.sibling));
+    assert!(!drawn(&shallow, fixture.b));
+    let deep = unfold_layout(&fixture, 3, 1.0, &[]);
+    assert!(drawn(&deep, fixture.b));
+    assert!(drawn(&deep, fixture.c));
+}
+
+#[test]
+fn unfolding_one_folder_adds_one_level_below_itself_and_nowhere_else() {
+    let fixture = unfold_fixture();
+    let once = unfold_layout(&fixture, 1, 1.0, &[(fixture.a, 1)]);
+    assert!(drawn(&once, fixture.b), "the unfolded folder shows a child");
+    assert!(
+        !drawn(&once, fixture.c),
+        "one click adds one level, not the whole subtree"
+    );
+    assert!(
+        !find(&once, NodeRef::Entry(fixture.sibling)).expanded,
+        "no other folder gains levels"
+    );
+    assert!(
+        find(&once, NodeRef::Entry(fixture.a)).expanded,
+        "the unfolded folder reports its children are drawn"
+    );
+    let twice = unfold_layout(&fixture, 1, 1.0, &[(fixture.a, 2)]);
+    assert!(drawn(&twice, fixture.c));
+    assert_eq!(once.known_sum, twice.known_sum);
+}
+
+#[test]
+fn a_folder_that_already_showed_children_gains_one_more_level() {
+    let fixture = unfold_fixture();
+    let plain = unfold_layout(&fixture, 2, 1.0, &[]);
+    assert!(drawn(&plain, fixture.b));
+    assert!(!drawn(&plain, fixture.c));
+    assert!(
+        !find(&plain, NodeRef::Entry(fixture.b)).expanded,
+        "at the drawn depth its own children stay out"
+    );
+    let unfolded = unfold_layout(&fixture, 2, 1.0, &[(fixture.a, 1)]);
+    assert!(
+        drawn(&unfolded, fixture.c),
+        "the click is not inert on a folder that already showed children"
+    );
+}
+
+#[test]
+fn unfolding_respects_the_minimum_cell_area() {
+    let fixture = unfold_fixture();
+    // The folder is drawn, its own content is not large enough to be opened: the threshold decides,
+    // and an unfolding click cannot override it.
+    let plain = unfold_layout(&fixture, 1, 1.0, &[]);
+    let cell = find(&plain, NodeRef::Entry(fixture.a));
+    let content = cell.content.area();
+    let minimum = content + (cell.rect.area() - content) / 2.0;
+    assert!(minimum <= cell.rect.area(), "the fixture leaves a gap");
+    let squeezed = unfold_layout(&fixture, 1, minimum, &[(fixture.a, 1)]);
+    assert!(
+        drawn(&squeezed, fixture.a),
+        "the folder itself is still drawn"
+    );
+    assert!(!drawn(&squeezed, fixture.b));
+    assert!(!find(&squeezed, NodeRef::Entry(fixture.a)).expanded);
+}
+
+#[test]
+fn a_chain_entry_that_is_not_a_folder_changes_nothing() {
+    let fixture = unfold_fixture();
+    let leaf = fixture
+        .index
+        .entries()
+        .find(|(_, entry)| entry.name == std::ffi::OsStr::new("leaf.bin"))
+        .unwrap()
+        .0;
+    let plain = unfold_layout(&fixture, 1, 1.0, &[]);
+    let with_file = unfold_layout(&fixture, 1, 1.0, &[(leaf, 4)]);
+    assert_eq!(plain.placed.len(), with_file.placed.len());
+}
+
+#[test]
+fn a_click_deep_inside_a_chain_still_adds_one_level() {
+    let mut index = Index::new("Nested unfold".into()).unwrap();
+    let root = index.root();
+    let a = insert_dir(&mut index, root, "a");
+    let b = insert_dir(&mut index, a, "b");
+    let c = insert_dir(&mut index, b, "c");
+    let d = insert_dir(&mut index, c, "d");
+    let leaf = insert_file(&mut index, d, "leaf.bin", Some(9));
+    index.set_state(root, State::Complete).unwrap();
+    let rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    let params = LayoutParams {
+        min_pixel_area: 1.0,
+        header_height: 16.0,
+        max_depth: 2,
+    };
+    let deep =
+        layout_with_metric_unfolded(&index, root, rect, params, SizeMetric::Logical, &[(a, 2)])
+            .unwrap();
+    assert!(drawn(&deep, d), "two extra levels reach four deep");
+    assert!(!drawn(&deep, leaf));
+    // `c` sits three levels down with its own children out. The click has to show one more level:
+    // counting what its ancestors already gave it is what keeps it from being inert.
+    let clicked = layout_with_metric_unfolded(
+        &index,
+        root,
+        rect,
+        params,
+        SizeMetric::Logical,
+        &[(a, 2), (c, 1)],
+    )
+    .unwrap();
+    assert!(drawn(&clicked, leaf), "a deep click shows one more level");
+}
+
+#[test]
+fn a_deep_chain_entry_keeps_its_ancestors_levels() {
+    let fixture = unfold_fixture();
+    // `a` opens to `b` and `b` opens to `c`: the second click keeps the first entry's levels.
+    let chain = [(fixture.a, 1), (fixture.b, 1)];
+    let layout = unfold_layout(&fixture, 1, 1.0, &chain);
+    assert!(drawn(&layout, fixture.c));
+    assert!(find(&layout, NodeRef::Entry(fixture.b)).expanded);
 }

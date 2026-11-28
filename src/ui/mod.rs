@@ -17,6 +17,8 @@ pub(crate) mod paint;
 mod shell_menu;
 pub mod text;
 pub(crate) mod theme;
+#[cfg(test)]
+mod unfold_tests;
 
 use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
@@ -49,6 +51,11 @@ const DRAIN_BUDGET: Duration = Duration::from_millis(6);
 // The depth bound is only a safety limit; deeper folders remain navigable without recursively
 // growing the rendered tree forever.
 const SAFETY_DEPTH: usize = 64;
+// Bound for the extra levels one folder can accumulate. It does not bound the drawn depth:
+// `unfold_limit` adds each entry's extras on top of what its ancestors already gave it, so a nested
+// chain can reach deeper than the options' own cap; the queue is iterative and `min_pixel_area`
+// keeps the cells readable, which is what makes that safe.
+const UNFOLD_LIMIT: u8 = SAFETY_DEPTH as u8;
 // Hold a close request this long so returning threads can finish; then detach the rest.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
@@ -101,6 +108,9 @@ struct ViewKey {
     // Part of the drawing, so a switch must invalidate the cached map like any other view change.
     show_free: bool,
     show_pending: bool,
+    // The unfolded chain is a counter instead of the chain itself: the key is compared on every
+    // frame, and hashing the folders would cost more than the rebuild it announces.
+    unfold_revision: u64,
 }
 
 struct VolumeMap {
@@ -206,6 +216,204 @@ fn subset_caption(
     })
 }
 
+/// Whether `id` hangs anywhere below `ancestor`. Bounded by the entry count, so a malformed chain
+/// cannot make the walk endless.
+fn is_below(index: &hogmap::index::Index, id: EntryId, ancestor: EntryId) -> bool {
+    let mut current = index.get(id).and_then(|entry| entry.parent);
+    let mut hops = 0;
+    while let Some(parent) = current {
+        if parent == ancestor {
+            return true;
+        }
+        hops += 1;
+        if hops > index.len() {
+            return false;
+        }
+        current = index.get(parent).and_then(|entry| entry.parent);
+    }
+    false
+}
+
+/// What a primary click leaves unfolded, and the notice the status bar owes the user.
+///
+/// `None` as the chain means the click does not change it: aggregates and groups keep answering as
+/// before, and so does a file already inside the chain, which the user decided on 2026-11-23 keeps
+/// the unfolded folders visible because it is not outside them.
+type UnfoldStep = (Option<Vec<(EntryId, u8)>>, Option<&'static str>);
+
+/// Keeps the selection on something the map draws. Closing or opening unfolded folders can leave
+/// the selected entry without a cell; the plan asks for its nearest drawn ancestor instead of a
+/// status line pointing at nothing.
+fn snapped_selection(
+    index: &hogmap::index::Index,
+    layout: &hogmap::treemap::Layout,
+    drawn_root: Option<EntryId>,
+    selected: Option<NodeRef>,
+) -> Option<NodeRef> {
+    let drawn = |node: NodeRef| layout.placed.iter().any(|cell| cell.node == node);
+    if let Some(node @ selected) = selected
+        && drawn(node)
+    {
+        return Some(selected);
+    }
+    // An aggregate or a group can vanish with the layout too; the nearest drawn ancestor of the
+    // folder it belongs to is the best answer available.
+    let mut id = match selected {
+        Some(NodeRef::Entry(id)) => id,
+        Some(NodeRef::Aggregate { parent } | NodeRef::Group { parent, .. }) => parent,
+        None => return None,
+    };
+    if drawn(NodeRef::Entry(id)) {
+        return Some(NodeRef::Entry(id));
+    }
+    // Bounded like `is_below`: a malformed parent chain must not hang the frame.
+    let mut hops = 0;
+    while let Some(parent) = index.get(id).and_then(|entry| entry.parent) {
+        if drawn(NodeRef::Entry(parent)) {
+            return Some(NodeRef::Entry(parent));
+        }
+        hops += 1;
+        if hops > index.len() {
+            break;
+        }
+        id = parent;
+    }
+    // The drawn root is the only cell above the selection that is certainly drawn: the index root
+    // can sit above an opened folder or above an opened subset.
+    Some(NodeRef::Entry(drawn_root.unwrap_or_else(|| index.root())))
+}
+
+/// Whether the new chain is the old one plus one level: the first entry, one more folder appended,
+/// or the last folder raised by one. Anything else (closing, truncating, or replacing an entry with
+/// a sibling) also redraws the map, so it is a visible result.
+fn plain_growth(before: &[(EntryId, u8)], after: &[(EntryId, u8)]) -> bool {
+    if before.is_empty() {
+        return after.len() == 1;
+    }
+    let same_length = after.len() == before.len()
+        && before[..before.len() - 1] == after[..before.len() - 1]
+        && before[before.len() - 1].0 == after[before.len() - 1].0;
+    let one_more = after.len() == before.len() + 1 && before == &after[..before.len()];
+    same_length || one_more
+}
+
+/// Entries actually drawn anywhere below one folder, counted by identity and descent rather than by
+/// geometry: raising the level of a folder whose direct children were already drawn adds the next
+/// generation, and only a count of everything below catches that. Zero says the click drew nothing
+/// readable — only a small-items block, or nothing — which is what D4 asks the status line to
+/// explain. Aggregates and groups are not entries, so a folder whose children all fell below the
+/// minimum area still counts zero.
+fn drawn_below(
+    layout: &hogmap::treemap::Layout,
+    index: &hogmap::index::Index,
+    folder: EntryId,
+) -> usize {
+    layout
+        .placed
+        .iter()
+        .filter(|cell| match cell.node {
+            NodeRef::Entry(id) => is_below(index, id, folder),
+            _ => false,
+        })
+        .count()
+}
+
+fn unfold_after_click(
+    index: &hogmap::index::Index,
+    drawn_root: Option<EntryId>,
+    chain: &[(EntryId, u8)],
+    node: NodeRef,
+) -> UnfoldStep {
+    let id = match node {
+        // An aggregate or a group opens with a double click and carries no children of its own, so
+        // it selects like before and leaves the chain alone.
+        NodeRef::Aggregate { .. } | NodeRef::Group { .. } => return (None, None),
+        NodeRef::Entry(id) => id,
+    };
+    let directory = index
+        .get(id)
+        .is_some_and(|entry| entry.kind == hogmap::index::Kind::Directory);
+    if !directory {
+        // Any entry of the chain may be the one showing this file: with nested unfolds the deepest
+        // entry is not always its folder, so every entry counts, as the user decided on 2026-11-23.
+        let inside = chain.iter().any(|(folder, _)| is_below(index, id, *folder));
+        return if inside || chain.is_empty() {
+            (None, None)
+        } else {
+            (Some(Vec::new()), None)
+        };
+    }
+    if Some(id) == drawn_root {
+        // The root of the drawn map never joins the chain: one more level there deepens the whole
+        // map instead of one folder, so clicking it closes everything.
+        return if chain.is_empty() {
+            (None, None)
+        } else {
+            (Some(Vec::new()), None)
+        };
+    }
+    if let Some(at) = chain.iter().position(|(folder, _)| *folder == id) {
+        // Already unfolded: truncate any deeper entry and add one level. The bound is the drawn
+        // depth bound, and a click past it changes nothing, which the status bar has to say.
+        let (_, extra) = chain[at];
+        if extra >= UNFOLD_LIMIT {
+            return (None, Some(text::UNFOLD_LIMIT));
+        }
+        let mut next = chain[..=at].to_vec();
+        next[at] = (id, extra + 1);
+        return (Some(next), None);
+    }
+    let mut next = match chain
+        .iter()
+        .rposition(|(folder, _)| is_below(index, id, *folder))
+    {
+        // A subfolder of the last unfolded one, or the sibling of an inner one: keep the ancestors
+        // that still contain it and unfold it once.
+        Some(at) => chain[..=at].to_vec(),
+        // Somewhere else entirely: the previous chain closes.
+        None => Vec::new(),
+    };
+    next.push((id, 1));
+    (Some(next), None)
+}
+
+/// The part of an unfolded chain this drawing may keep. A flat or grouped view closes it, and an
+/// entry that is gone, stopped being a folder or no longer hangs from the drawn root would unfold
+/// something else, so it is dropped instead.
+fn kept_unfold(
+    chain: &[(EntryId, u8)],
+    index: &hogmap::index::Index,
+    drawn_root: EntryId,
+    flat: bool,
+    grouping: GroupBy,
+) -> Vec<(EntryId, u8)> {
+    if flat || grouping != GroupBy::None {
+        return Vec::new();
+    }
+    chain
+        .iter()
+        .copied()
+        .filter(|(id, extra)| {
+            *extra > 0
+                && *id != drawn_root
+                && index
+                    .get(*id)
+                    .is_some_and(|entry| entry.kind == hogmap::index::Kind::Directory)
+                && is_below(index, *id, drawn_root)
+        })
+        .collect()
+}
+
+/// Where a double click navigates. The second click lands on geometry the first one changed, so it
+/// uses the target that click recorded while the chain still carries that revision; otherwise it
+/// takes whatever the pointer is on.
+fn double_target(clicked: NodeRef, target: Option<(NodeRef, u64)>, revision: u64) -> NodeRef {
+    match target {
+        Some((node, left)) if left == revision => node,
+        _ => clicked,
+    }
+}
+
 #[derive(Debug)]
 struct ContextMenuRequest {
     path: PathBuf,
@@ -245,6 +453,21 @@ pub struct HogMap {
     pub(crate) version: u64,
     history: History,
     selected: Option<NodeRef>,
+    /// Folders unfolded inside their own cells, outermost first, each with the extra depth levels a
+    /// click added. Session-only, like the other view controls, and cleared by navigation.
+    unfolded: Vec<(EntryId, u8)>,
+    /// Bumps on every change of `unfolded`; part of the view key, so a change redraws the map.
+    unfold_revision: u64,
+    /// The folder the last primary click unfolded, with the revision it left behind. The second
+    /// click of a double click lands on geometry the first one changed, so it resolves against this
+    /// target instead of whatever now sits under the pointer.
+    unfold_target: Option<(NodeRef, u64)>,
+    /// A folder just unfolded whose children may not have appeared; the status bar explains the
+    /// click once the map is rebuilt instead of leaving it looking ignored.
+    unfold_check: Option<(EntryId, u64)>,
+    /// The selection may have lost its cell when the chain changed; the next rebuild moves it to
+    /// its nearest drawn ancestor.
+    selection_check: bool,
     pending_menu: Option<ContextMenuRequest>,
     menu_notice: Option<String>,
     notices: hogmap::notices::Notices,
@@ -405,6 +628,11 @@ impl HogMap {
             ghost_baseline: None,
             ghosts: hogmap::ghosts::Ghosts::default(),
             metric: SizeMetric::Logical,
+            unfolded: Vec::new(),
+            unfold_revision: 0,
+            unfold_target: None,
+            unfold_check: None,
+            selection_check: false,
             cache: None,
             volume_map: None,
             last_presented_view: None,
@@ -485,6 +713,7 @@ impl HogMap {
     fn clear_ghosts(&mut self) {
         self.ghosts.clear();
         self.ghost_baseline = None;
+        self.clear_unfold();
         self.history = History::default();
         self.selected = None;
         self.cache = None;
@@ -790,6 +1019,7 @@ impl HogMap {
         self.resolution = ConflictResolution::Waiting;
         self.resolution_revision = 0;
         self.history = History::default();
+        self.clear_unfold();
         self.selected = None;
         self.pending_menu = None;
         self.menu_notice = self.rescan_reason.clone();
@@ -1076,8 +1306,75 @@ impl HogMap {
     }
 
     fn navigate(&mut self, location: Location) {
+        self.clear_unfold();
         self.history.visit(location);
         self.selected = None;
+    }
+
+    /// Closes every unfolded folder. Navigation, another scan or snapshot, another grouping and a
+    /// flat view each start from a closed chain, and the revision bump stops a stored click target
+    /// from naming a folder in the new drawing.
+    fn clear_unfold(&mut self) {
+        if !self.unfolded.is_empty() {
+            self.unfolded.clear();
+            self.unfold_revision = self.unfold_revision.wrapping_add(1);
+            self.selection_check = true;
+        }
+        self.unfold_target = None;
+        self.unfold_check = None;
+    }
+
+    /// One primary click on a cell: a folder unfolds inside its own rectangle and everything else
+    /// closes the chain, as the user decided on 2026-11-23. Navigating stays on the double click.
+    fn unfold_click(&mut self, node: NodeRef) {
+        self.selected = Some(node);
+        self.menu_notice = None;
+        self.context.request_repaint();
+        // A flat or grouped drawing has no levels to unfold: the pruning pass would close the chain
+        // in the same frame, so the click would pay a full rebuild to change nothing. The target is
+        // still recorded first: the second click of a double click resolves against it, and a stale
+        // one would resolve to a node the click never touched.
+        self.unfold_target = Some((node, self.unfold_revision));
+        if self.flat || self.grouping != GroupBy::None {
+            return;
+        }
+        let next = {
+            let Some(index) = self.ghosts.display.as_ref().or(self.reducer.index()) else {
+                return;
+            };
+            unfold_after_click(index, self.drawn_root(), &self.unfolded, node)
+        };
+        let (chain, notice) = next;
+        if let Some(chain) = chain {
+            // Only a click that grows the chain without moving anything else owes the “nothing new”
+            // notice: appending one folder, or raising the last one. Closing, truncating or swapping
+            // an entry for a sibling of the same depth redraws levels the user was looking at, which
+            // is a visible result, and claiming otherwise would be false. Asking again for a level
+            // that draws nothing is the case D4 wants explained, and that includes clicking the same
+            // folder a second time.
+            let grew = plain_growth(&self.unfolded, &chain);
+            self.unfolded = chain;
+            self.unfold_revision = self.unfold_revision.wrapping_add(1);
+            self.last_layout = None;
+            self.selection_check = true;
+            self.unfold_check = match (grew, node) {
+                (true, NodeRef::Entry(id)) => Some((id, self.unfold_revision)),
+                _ => None,
+            };
+        }
+        if let Some(notice) = notice {
+            self.menu_notice = Some(notice.to_owned());
+        }
+        self.unfold_target = Some((node, self.unfold_revision));
+    }
+
+    /// The entry drawn as the root of the map: the opened folder or the root of the opened subset.
+    /// It never unfolds, because one more level there would deepen the whole map.
+    fn drawn_root(&self) -> Option<EntryId> {
+        match self.cache.as_ref()?.layout.placed.first()?.node {
+            NodeRef::Entry(id) => Some(id),
+            _ => None,
+        }
     }
 
     /// One more or one fewer level drawn below the current root. Depth is separate from the
@@ -1257,6 +1554,11 @@ impl HogMap {
             // focused; the response recorded by the last draw is the evidence.
             if self.filter_focused {
                 self.filter_focused = false;
+            } else if !self.unfolded.is_empty() {
+                // Closing what a click unfolded comes before stopping the scan: Escape undoes the
+                // last thing the pointer did on the map.
+                self.clear_unfold();
+                self.context.request_repaint();
             } else {
                 self.cancel();
             }
@@ -1318,10 +1620,12 @@ impl HogMap {
             self.navigate(Location::default());
         }
         if context.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowLeft)) {
+            self.clear_unfold();
             self.history.back();
             self.selected = None;
         }
         if context.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowRight)) {
+            self.clear_unfold();
             self.history.forward();
             self.selected = None;
         }
@@ -1576,6 +1880,7 @@ impl HogMap {
                 )
                 .clicked()
                 {
+                    self.clear_unfold();
                     self.history.back();
                     self.selected = None;
                 }
@@ -1588,6 +1893,7 @@ impl HogMap {
                 )
                 .clicked()
                 {
+                    self.clear_unfold();
                     self.history.forward();
                     self.selected = None;
                 }
@@ -2316,6 +2622,23 @@ impl HogMap {
             );
             return;
         };
+        // The chain belongs to this drawing: a folder that vanished, stopped being a folder or no
+        // longer hangs from the root being drawn is dropped before the key is built, so the rebuild
+        // never unfolds something else.
+        if !self.unfolded.is_empty() {
+            // The root of the drawing is already in the cached layout. Resolving the location here
+            // would walk the whole index once per path component on every frame, and the chain
+            // never outlives the drawing it belongs to: navigation closes it.
+            let drawn_root = self.drawn_root().unwrap_or_else(|| index.root());
+            let kept = kept_unfold(&self.unfolded, index, drawn_root, self.flat, self.grouping);
+            if kept != self.unfolded {
+                self.unfolded = kept;
+                self.unfold_revision = self.unfold_revision.wrapping_add(1);
+                // The chain just lost levels without a click, so the selection may have lost its
+                // cell: Flat and a grouping change reach the map through this prune.
+                self.selection_check = true;
+            }
+        }
         let rect = Rect::new(area.min.x, area.min.y, area.width(), area.height());
         let mut key = ViewKey {
             version: self.version,
@@ -2328,6 +2651,7 @@ impl HogMap {
             options: self.options,
             show_free: self.show_free,
             show_pending: self.show_pending,
+            unfold_revision: self.unfold_revision,
         };
         let shown = self.volume_map.as_ref().map(|map| &map.key);
         let dirty = shown != Some(&key) || (self.geometry_filter && self.filter_changed);
@@ -2342,6 +2666,7 @@ impl HogMap {
                 || shown.options != key.options
                 || shown.show_free != key.show_free
                 || shown.show_pending != key.show_pending
+                || shown.unfold_revision != key.unfold_revision
         });
         let due = self.last_layout.is_none_or(|last| {
             last.elapsed() >= LAYOUT_INTERVAL.max(self.last_layout_cost.saturating_mul(4))
@@ -2411,6 +2736,9 @@ impl HogMap {
             );
             key.rect = rect;
             if rect.width <= 1.0 || rect.height <= 1.0 {
+                // Nothing is laid out, so no pending explanation or selection fix can be settled.
+                self.unfold_check = None;
+                self.selection_check = false;
                 self.cache = None;
                 composition::draw(ui, palette, &mut self.volume_map.as_mut().unwrap().cells);
                 self.last_layout = Some(Instant::now());
@@ -2461,7 +2789,7 @@ impl HogMap {
                     self.geometry_filter.then_some(results.matches.as_slice()),
                 )
             } else if self.geometry_filter {
-                treemap::layout_filtered(
+                treemap::layout_filtered_unfolded(
                     index,
                     root,
                     subset,
@@ -2469,18 +2797,27 @@ impl HogMap {
                     params,
                     self.metric,
                     &results.matches,
+                    &self.unfolded,
                 )
             } else {
                 match subset {
-                    Some(members) => treemap::layout_members_with_metric(
+                    Some(members) => treemap::layout_members_with_metric_unfolded(
                         index,
                         root,
                         members,
                         rect,
                         params,
                         self.metric,
+                        &self.unfolded,
                     ),
-                    None => treemap::layout_with_metric(index, root, rect, params, self.metric),
+                    None => treemap::layout_with_metric_unfolded(
+                        index,
+                        root,
+                        rect,
+                        params,
+                        self.metric,
+                        &self.unfolded,
+                    ),
                 }
             };
             self.last_rebuild.layout = phase.elapsed();
@@ -2519,8 +2856,57 @@ impl HogMap {
                         paint: None,
                     });
                     self.filter_changed = false;
+                    if std::mem::take(&mut self.selection_check)
+                        && let Some(cache) = self.cache.as_ref()
+                    {
+                        let drawn_root = self.drawn_root();
+                        self.selected =
+                            snapped_selection(index, &cache.layout, drawn_root, self.selected);
+                    }
+                    // A click that changed the chain but left the folder without children drawn
+                    // shows nothing new; say so instead of leaving it looking ignored.
+                    if self
+                        .unfold_check
+                        .is_some_and(|(_, revision)| revision != self.unfold_revision)
+                    {
+                        // A pending explanation belongs to the click that armed it; a later rebuild
+                        // must not carry it into an unrelated change.
+                        self.unfold_check = None;
+                    }
+                    if let Some((target, revision)) = self.unfold_check
+                        && revision == self.unfold_revision
+                    {
+                        self.unfold_check = None;
+                        // Count the folder's own children that ended up drawn: a folder whose
+                        // children all fall below the minimum area keeps `expanded` true and draws
+                        // one aggregate, so the flag alone cannot tell a real new level from a
+                        // click that changed nothing.
+                        let after = self
+                            .cache
+                            .as_ref()
+                            .map_or(0, |cache| drawn_below(&cache.layout, index, target));
+                        let before = previous
+                            .as_ref()
+                            .map_or(0, |cache| drawn_below(&cache.layout, index, target));
+                        // Comparing two layouts only means something when both were built for the
+                        // same rectangle: a resize or a DPI change between the click and the rebuild
+                        // moves every count on its own.
+                        let same_rect = previous
+                            .as_ref()
+                            .zip(self.cache.as_ref())
+                            .is_some_and(|(old, new)| old.key.rect == new.key.rect);
+                        // Nothing readable inside, or nothing new at all: both are the click D4
+                        // asked about, and both leave the same explanation.
+                        if after == 0 || (same_rect && after <= before) {
+                            self.menu_notice = Some(text::UNFOLD_NOTHING.to_owned());
+                        }
+                    }
                 }
                 Err(error) => {
+                    // No layout means no cell to explain or to move the selection to: a pending
+                    // notice would surface later, on an unrelated rebuild.
+                    self.unfold_check = None;
+                    self.selection_check = false;
                     // Geometry/context validation is metric-independent. With nonnegative
                     // weights, every subtotal fits if the whole apparent total fits; no second
                     // layout is needed to rule out SizeOverflow in the other metric.
@@ -2575,6 +2961,9 @@ impl HogMap {
             let location = &cache.key.location;
             let members = location.resolve(index).and_then(|(_, members)| members);
             let caption = subset_caption(location, members.as_deref(), self.metric);
+            // A flat or grouped drawing answers no clicks by unfolding, so its tooltip must not
+            // promise it.
+            let unfolds = !self.flat && self.grouping == GroupBy::None;
             cache.cells = paint::prepare(
                 ui,
                 index,
@@ -2583,6 +2972,7 @@ impl HogMap {
                 self.metric,
                 &self.classes,
                 self.map_style,
+                unfolds,
             );
             for (placed, cell) in cache.layout.placed.iter().zip(&mut cache.cells) {
                 if let NodeRef::Entry(id) = placed.node {
@@ -2635,6 +3025,7 @@ impl HogMap {
                 .on_hover_text(&cache.cells[hovered].tooltip);
         }
         let mut zoom = None;
+        let mut primary = None;
         let mut context_target = None;
         let mut focused = None;
         let generation = self.reducer.generation().value();
@@ -2670,12 +3061,21 @@ impl HogMap {
             if control.has_focus() {
                 focused = Some(interactive);
             }
-            if control.clicked() {
-                self.selected = Some(cell.node);
-                ui.ctx().request_repaint();
-            }
+            // The second click of a double click also reports a click, and by then the geometry is
+            // the one the first click unfolded. It navigates to the recorded target instead of
+            // whatever now sits under the pointer; the first click's unfolding is applied at the
+            // end of this frame, so nothing waits on a timer.
             if control.double_clicked() {
-                zoom = Some(cell.node);
+                zoom = Some(double_target(
+                    cell.node,
+                    self.unfold_target,
+                    self.unfold_revision,
+                ));
+            } else if control.triple_clicked() {
+                // A third click in the same burst is not a new intent: the second one already
+                // navigated, so unfolding whatever now sits under the pointer would surprise.
+            } else if control.clicked() && primary.is_none() {
+                primary = Some(cell.node);
             }
             if control.secondary_clicked() {
                 context_target = control
@@ -2684,12 +3084,18 @@ impl HogMap {
             }
         }
         if let Some(position) = hovered {
-            if response.clicked() {
-                self.selected = Some(cache.layout.placed[position].node);
-                ui.ctx().request_repaint();
-            }
+            // The cells answer on their own rectangles; this layer only covers what is left of the
+            // map, so it must not repeat a click a cell already reported.
             if response.double_clicked() {
-                zoom = Some(cache.layout.placed[position].node);
+                zoom = Some(double_target(
+                    cache.layout.placed[position].node,
+                    self.unfold_target,
+                    self.unfold_revision,
+                ));
+            } else if response.triple_clicked() {
+                // Same as in the cell loop: the burst already navigated once.
+            } else if response.clicked() && primary.is_none() {
+                primary = Some(cache.layout.placed[position].node);
             }
             if response.secondary_clicked() {
                 context_target = response
@@ -2798,6 +3204,9 @@ impl HogMap {
             // Include label preparation and mesh tessellation in the adaptive scan backoff.
             self.last_layout_cost = started.elapsed();
             self.last_layout = Some(Instant::now());
+        }
+        if let Some(node) = primary {
+            self.unfold_click(node);
         }
         if let Some(node) = zoom {
             self.zoom(node);

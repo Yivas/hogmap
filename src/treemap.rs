@@ -156,7 +156,28 @@ pub fn layout_with_metric(
     params: LayoutParams,
     metric: SizeMetric,
 ) -> Result<Layout, LayoutError> {
-    layout_selection(index, root, None, rect, params, metric, None)
+    layout_with_metric_unfolded(index, root, rect, params, metric, &[])
+}
+
+/// Lays out a subtree by `metric` with folders unfolded inside their own cells.
+///
+/// `unfold` names folders below `root`, outermost first, each with the extra levels a click added.
+/// A chain entry keeps whatever limit its parent already gave it and adds its `extra` on top, so
+/// every click draws one level more and none drops below `max(params.max_depth, its own depth)`.
+/// A folder with no chain entry keeps its parent's limit, which can sit well past
+/// `params.max_depth` after an outer click; with no chain at all every folder keeps
+/// `params.max_depth`. An entry that is not a folder is ignored, and so is `root`: the root of the
+/// drawn map never gains levels, because that would deepen the whole map.
+/// `params.min_pixel_area` still decides whether a folder shows anything.
+pub fn layout_with_metric_unfolded(
+    index: &Index,
+    root: EntryId,
+    rect: Rect,
+    params: LayoutParams,
+    metric: SizeMetric,
+    unfold: &[(EntryId, u8)],
+) -> Result<Layout, LayoutError> {
+    layout_selection(index, root, None, rect, params, metric, None, unfold)
 }
 
 /// Lays out selected siblings by logical bytes, keeping their original IDs and descendant trees.
@@ -180,6 +201,20 @@ pub fn layout_members_with_metric(
     params: LayoutParams,
     metric: SizeMetric,
 ) -> Result<Layout, LayoutError> {
+    layout_members_with_metric_unfolded(index, parent, members, rect, params, metric, &[])
+}
+
+/// Lays out selected siblings by `metric` with folders unfolded; membership and unfolding rules
+/// match `layout_members` and `layout_with_metric_unfolded`.
+pub fn layout_members_with_metric_unfolded(
+    index: &Index,
+    parent: EntryId,
+    members: &[EntryId],
+    rect: Rect,
+    params: LayoutParams,
+    metric: SizeMetric,
+    unfold: &[(EntryId, u8)],
+) -> Result<Layout, LayoutError> {
     let mut seen = HashSet::new();
     if members.is_empty()
         || members.iter().any(|id| {
@@ -191,7 +226,16 @@ pub fn layout_members_with_metric(
     {
         return Err(LayoutError::UnknownRoot);
     }
-    layout_selection(index, parent, Some(members), rect, params, metric, None)
+    layout_selection(
+        index,
+        parent,
+        Some(members),
+        rect,
+        params,
+        metric,
+        None,
+        unfold,
+    )
 }
 
 /// Filters geometry using previously evaluated decisions. Unknown files retain their observed
@@ -204,6 +248,22 @@ pub fn layout_filtered(
     params: LayoutParams,
     metric: SizeMetric,
     matches: &[crate::filter::Match],
+) -> Result<Layout, LayoutError> {
+    layout_filtered_unfolded(index, root, members, rect, params, metric, matches, &[])
+}
+
+/// Filters geometry using previously evaluated decisions, with folders unfolded; the unfolding
+/// rule is the one `layout_with_metric_unfolded` documents.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_filtered_unfolded(
+    index: &Index,
+    root: EntryId,
+    members: Option<&[EntryId]>,
+    rect: Rect,
+    params: LayoutParams,
+    metric: SizeMetric,
+    matches: &[crate::filter::Match],
+    unfold: &[(EntryId, u8)],
 ) -> Result<Layout, LayoutError> {
     if matches.len() != index.len()
         || members.is_some_and(|members| {
@@ -223,9 +283,40 @@ pub fn layout_filtered(
             return Err(LayoutError::UnknownRoot);
         }
     }
-    layout_selection(index, root, members, rect, params, metric, Some(matches))
+    layout_selection(
+        index,
+        root,
+        members,
+        rect,
+        params,
+        metric,
+        Some(matches),
+        unfold,
+    )
 }
 
+/// The depth limit of one folder, given the limit its parent already reached. A folder with no
+/// chain entry of its own keeps its parent's limit. An unfolded folder keeps whatever its
+/// ancestors already gave it and adds its extra levels on top, never dropping below
+/// `max(max_depth, depth)`; that is one level more than it drew before, so no click is inert, not
+/// even on a folder deep inside a chain whose levels ran past `max_depth`. A folder that already
+/// showed children gains exactly one visible level.
+fn unfold_limit(
+    unfold: &[(EntryId, u8)],
+    max_depth: usize,
+    parent_limit: usize,
+    depth: usize,
+    id: EntryId,
+) -> usize {
+    match unfold.iter().find(|(folder, _)| *folder == id) {
+        Some((_, extra)) => parent_limit
+            .max(max_depth.max(depth))
+            .saturating_add(usize::from(*extra)),
+        None => parent_limit,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn layout_selection(
     index: &Index,
     root: EntryId,
@@ -234,6 +325,7 @@ fn layout_selection(
     params: LayoutParams,
     metric: SizeMetric,
     matches: Option<&[crate::filter::Match]>,
+    unfold: &[(EntryId, u8)],
 ) -> Result<Layout, LayoutError> {
     validate_rect(rect)?;
     if !params.min_pixel_area.is_finite() || params.min_pixel_area <= 0.0 {
@@ -305,10 +397,18 @@ fn layout_selection(
     };
 
     let mut queue = VecDeque::new();
+    // `max_depth` zero draws only the root, unfolded entries or not: the chain adds levels, it
+    // never creates the first one.
     if root_entry.kind == Kind::Directory && params.max_depth > 0 {
-        queue.push_back((root, root_placed.content, 1_usize, 0_usize));
+        queue.push_back((
+            root,
+            root_placed.content,
+            1_usize,
+            0_usize,
+            params.max_depth,
+        ));
     }
-    while let Some((parent, content, depth, placed_at)) = queue.pop_front() {
+    while let Some((parent, content, depth, placed_at, limit)) = queue.pop_front() {
         let slot = parent.position();
         if !data.sorted[slot] {
             data.children[slot].sort_by(|a, b| {
@@ -393,11 +493,18 @@ fn layout_selection(
                         cell_totals,
                         header_for_depth(depth, params.header_height),
                     );
+                    let child_limit = unfold_limit(unfold, params.max_depth, limit, depth, id);
                     if entry.kind == Kind::Directory
-                        && depth < params.max_depth
+                        && depth < child_limit
                         && placed.content.area() >= params.min_pixel_area
                     {
-                        queue.push_back((id, placed.content, depth + 1, result.placed.len()));
+                        queue.push_back((
+                            id,
+                            placed.content,
+                            depth + 1,
+                            result.placed.len(),
+                            child_limit,
+                        ));
                     }
                     result.placed.push(placed);
                 }
@@ -456,6 +563,8 @@ pub fn layout_grouped(
         },
         metric,
         matches,
+        // Grouping never unfolds: changing the grouping clears the chain.
+        &[],
     )?;
     let totals = subtree_totals(index, metric, matches)?;
     // A directory only remains after filtering if a file below it remains. Its scan-state

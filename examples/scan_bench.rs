@@ -811,6 +811,7 @@ fn run(args: Arguments) -> Result<bool, &'static str> {
                     hogmap::index::SizeMetric::Logical,
                     &hogmap::filter::ClassTable::default(),
                     theme::MapStyle::FlatColors,
+                    true,
                 ));
             },
         );
@@ -1057,6 +1058,7 @@ fn ui_bench() -> Result<bool, &'static str> {
             SizeMetric::Logical,
             &hogmap::filter::ClassTable::default(),
             theme::MapStyle::FlatColors,
+            true,
         );
     });
     println!(
@@ -1090,6 +1092,7 @@ fn ui_bench() -> Result<bool, &'static str> {
                 SizeMetric::Logical,
                 &hogmap::filter::ClassTable::default(),
                 theme::MapStyle::FlatColors,
+                true,
             );
         });
         labels.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -1175,6 +1178,7 @@ fn ui_bench() -> Result<bool, &'static str> {
                     SizeMetric::Logical,
                     &hogmap::filter::ClassTable::default(),
                     theme::MapStyle::FlatColors,
+                    true,
                 );
                 paint::draw(
                     ui.painter(),

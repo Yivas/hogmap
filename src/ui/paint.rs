@@ -56,6 +56,10 @@ pub fn rect(rect: Rect) -> egui::Rect {
 
 /// `subset` describes the members being drawn when the map shows an aggregate's members only.
 /// `metric` is the one `layout` was weighed by; tooltips and accessible labels name it.
+// Every argument is an independent input of the drawing (snapshot, geometry, subset caption,
+// metric, classes, style and whether the map answers unfold clicks); grouping them into a struct
+// would only move the list elsewhere.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare(
     ui: &egui::Ui,
     index: &Index,
@@ -64,6 +68,7 @@ pub fn prepare(
     metric: SizeMetric,
     classes: &ClassTable,
     style: MapStyle,
+    unfolds: bool,
 ) -> Vec<Cell> {
     // The layout places parents before their descendants, so a parent's depth is always known.
     let mut depths: HashMap<EntryId, usize> = HashMap::new();
@@ -122,7 +127,18 @@ pub fn prepare(
             let mut tooltip = if matches!(cell.node, NodeRef::Aggregate { .. }) {
                 text::aggregate_tooltip(cell.members.len(), &size, metric)
             } else {
-                text::tooltip(&name, &size, state_label, metric, kind == Kind::Directory)
+                // The drawn root never unfolds: one more level there would deepen the whole map,
+                // so its tooltip must not promise it.
+                text::tooltip(
+                    &name,
+                    &size,
+                    state_label,
+                    metric,
+                    kind == Kind::Directory,
+                    // The drawn root never unfolds, and a flat or grouped map answers no unfold
+                    // clicks at all; a double click still opens a folder there.
+                    unfolds && position != 0,
+                )
             };
             if matches!(cell.node, NodeRef::Group { .. }) {
                 tooltip.push_str(&format!(
@@ -828,6 +844,7 @@ mod tests {
                 SizeMetric::Logical,
                 &ClassTable::default(),
                 MapStyle::FlatColors,
+                true,
             );
             let (label, _) = cells[0]
                 .label
@@ -896,6 +913,7 @@ mod tests {
                 SizeMetric::Logical,
                 &ClassTable::default(),
                 MapStyle::FlatColors,
+                true,
             );
             let (label, _) = cells[0]
                 .label
@@ -954,6 +972,7 @@ mod tests {
                 SizeMetric::Logical,
                 &ClassTable::default(),
                 MapStyle::FlatColors,
+                true,
             );
             let (label, _) = cells[0]
                 .label
@@ -1037,7 +1056,16 @@ mod tests {
             index.insert(second, "leaf.bin".into(), Kind::File, hogmap::index::Sizes { logical: Some(4096), allocated: Some(4096) }, None, State::Complete).unwrap();
             index.set_state(root, State::Complete).unwrap();
             let layout = hogmap::treemap::layout(&index, root, Rect::new(0.0, 0.0, 800.0, 600.0), hogmap::treemap::LayoutParams { min_pixel_area: 1.0, header_height: 20.0, max_depth: 2 }).unwrap();
-            let cells = prepare(ui, &index, &layout, None, SizeMetric::Logical, &ClassTable::default(), MapStyle::FlatColors);
+            let cells = prepare(
+                ui,
+                &index,
+                &layout,
+                None,
+                SizeMetric::Logical,
+                &ClassTable::default(),
+                MapStyle::FlatColors,
+                true,
+            );
             assert_eq!(cells.len(), 3);
             for ((placed, cell), height) in layout.placed.iter().zip(&cells).zip([20.0, 16.0, 15.0]) {
                 let header = placed.header.unwrap();
