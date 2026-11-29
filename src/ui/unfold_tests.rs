@@ -610,6 +610,46 @@ fn a_double_click_in_flat_view_opens_the_folder_under_the_pointer() {
 }
 
 #[test]
+fn closing_the_chain_moves_a_selection_that_lost_its_cell_to_the_folder_still_drawn() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let alpha = point(&app, node(&app, "alpha"));
+    click(&mut app, alpha, 0.1);
+    let beta = point(&app, node(&app, "beta"));
+    click(&mut app, beta, 0.5);
+    assert_eq!(app.selected, Some(node(&app, "beta")));
+    let context = app.context.clone();
+    let _ = context.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            time: Some(1.0),
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::default(),
+            }],
+            ..Default::default()
+        },
+        |_ui| app.shortcuts(&context),
+    );
+    assert!(app.unfolded.is_empty());
+    // The rebuild that follows closes the chain and leaves the selection on `beta`, which is no
+    // longer drawn: it has to move up to the folder that still is.
+    frame(&mut app, vec![], 1.2);
+    assert!(
+        !drawn(&app, node(&app, "beta")),
+        "beta is out of the drawing"
+    );
+    assert_eq!(
+        app.selected,
+        Some(node(&app, "alpha")),
+        "the selection moved to the nearest folder still drawn"
+    );
+}
+
+#[test]
 fn a_flat_view_closes_the_chain() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
