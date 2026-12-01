@@ -11,6 +11,8 @@ mod files;
 mod icons;
 mod live;
 pub(crate) mod logic;
+#[cfg(test)]
+mod measure_tests;
 mod options;
 pub(crate) mod paint;
 #[cfg(windows)]
