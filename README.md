@@ -60,7 +60,7 @@ The project is open source and collaborative, and issues are welcome now: ideas,
 
 Pull requests are welcome too, with one condition. Open an issue first and settle the change before writing it. Build, test and formatting commands are listed in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-[CONTRIBUTING.md](CONTRIBUTING.md) has the details, [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) covers how people are expected to behave, and [SECURITY.md](SECURITY.md) explains where a vulnerability report goes instead of a public issue.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the details, [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) covers how people are expected to behave, [SECURITY.md](SECURITY.md) explains where a vulnerability report goes instead of a public issue, and [CHANGELOG.md](CHANGELOG.md) records what changed between versions.
 
 ## License
 
