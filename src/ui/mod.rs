@@ -2439,9 +2439,17 @@ impl HogMap {
                 .and_then(|index| index.summary_for(self.metric).ok())
                 .map(|summary| summary.known_bytes),
         );
+        // The panel frame has to paint the chrome itself: `Frame::new()` is transparent, so without
+        // a fill the bar shows the window clear colour, which reads as a black band in the light
+        // theme while the panels above and below do follow it.
+        let palette = Theme::current(ui.ctx()).palette();
         egui::Panel::bottom("status")
             .exact_size(24.0)
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 3)))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.chrome)
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
+            )
             .show(ui, |ui| {
                 ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.0));
                 ui.horizontal(|ui| {
