@@ -711,7 +711,14 @@ pub fn focus_ring(painter: &egui::Painter, area: egui::Rect, palette: &Palette) 
 
 /// The ring's geometry, kept apart so a test can measure it without a painter.
 fn focus_ring_shapes(area: egui::Rect, palette: &Palette, shapes: &mut Vec<Shape>) {
-    let width = 2.0_f32.min(area.width()).min(area.height());
+    // A header band is 16 points tall and its text fills almost all of it, so a 2-point ring drawn
+    // inside cuts through the glyphs at the top and bottom. Short controls get the thinnest stroke
+    // that still reads, which keeps the ring off the letters. The rule applies to every short
+    // control that draws a ring (map cells and the dialog's), not only to header bands.
+    let short = area.height() < 24.0;
+    let width = if short { 1.0_f32 } else { 2.0_f32 }
+        .min(area.width())
+        .min(area.height());
     shapes.push(Shape::rect_stroke(
         area,
         0,
@@ -784,6 +791,9 @@ mod tests {
             (1.0, 1.0),
             (2.0, 20.0),
             (40.0, 40.0),
+            // The header band a directory cell gets at depth 3 is 15 points tall and wide: this is
+            // the case the thinner stroke exists for, and the old code gave it 2 points.
+            (100.0, 15.0),
         ] {
             let area = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(width, height));
             let mut shapes = Vec::new();
@@ -802,6 +812,28 @@ mod tests {
                     "{width}x{height}: {painted:?} escapes {area:?}"
                 );
             }
+        }
+
+        // The stroke width is what changes with the control's height: a short control gets 1 point
+        // and a tall one keeps 2. Without this the containment check above passes with either.
+        for (width, height, expected) in
+            [(100.0, 15.0, 1.0), (100.0, 24.0, 2.0), (100.0, 40.0, 2.0)]
+        {
+            let area = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(width, height));
+            let mut shapes = Vec::new();
+            focus_ring_shapes(area, palette, &mut shapes);
+            let widest = shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    Shape::Rect(rect) => Some(rect.stroke.width),
+                    Shape::LineSegment { stroke, .. } => Some(stroke.width),
+                    _ => None,
+                })
+                .fold(0.0_f32, f32::max);
+            assert!(
+                (widest - expected).abs() < 0.01,
+                "{width}x{height}: ring is {widest} points wide, expected {expected}"
+            );
         }
     }
 
