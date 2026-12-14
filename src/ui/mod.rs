@@ -17,6 +17,7 @@ mod options;
 pub(crate) mod paint;
 #[cfg(windows)]
 mod shell_menu;
+mod status_details;
 pub mod text;
 pub(crate) mod theme;
 #[cfg(test)]
@@ -510,6 +511,8 @@ pub struct HogMap {
     volume_map: Option<VolumeMap>,
     last_presented_view: Option<ViewKey>,
     status_cache: Option<StatusCache>,
+    /// The whole status text, read in its own session-only window instead of a tooltip.
+    status_details: status_details::StatusDetails,
     layout_failure: Option<LayoutFailure>,
     pub(crate) last_layout: Option<Instant>,
     pub(crate) last_layout_cost: Duration,
@@ -639,6 +642,7 @@ impl HogMap {
             volume_map: None,
             last_presented_view: None,
             status_cache: None,
+            status_details: status_details::StatusDetails::default(),
             layout_failure: None,
             last_layout: None,
             last_layout_cost: Duration::ZERO,
@@ -1556,6 +1560,11 @@ impl HogMap {
             // focused; the response recorded by the last draw is the evidence.
             if self.filter_focused {
                 self.filter_focused = false;
+            } else if self.status_details.is_open() {
+                // The detail window is the last thing that opened, so Escape closes it and gives
+                // the focus back to its activator: the scan and the unfolded folders stay.
+                self.status_details.close();
+                self.context.request_repaint();
             } else if !self.unfolded.is_empty() {
                 // Closing what a click unfolded comes before stopping the scan: Escape undoes the
                 // last thing the pointer did on the map.
@@ -2461,9 +2470,18 @@ impl HogMap {
                     status.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &data.accessible)
                     });
+                    // The bar keeps its height and its readouts; the whole text is read in the
+                    // window the activator opens, so the hover only summarises it. `data.brief`
+                    // is the selection readout, so the hover summary has its own name.
+                    let hover_brief = text::status_details_brief(
+                        &data.master,
+                        data.error.as_deref(),
+                        data.layout_error.as_deref(),
+                    );
                     if status.hovered() {
-                        status.on_hover_text(&data.detail);
+                        status.on_hover_text(&hover_brief);
                     }
+                    self.status_details.activator(ui, &hover_brief);
                     ui.separator();
                     let selected = ui.add_sized(
                         egui::vec2(ui.available_width(), 18.0),
@@ -3269,6 +3287,8 @@ impl HogMap {
         self.controls(ui);
         self.notices_panel(ui);
         self.status(ui);
+        // The bar has just refreshed the status this window reads, so both show one status.
+        self.status_details_window(&context);
         self.volume_header(ui);
         let map_background = Theme::current(&context).palette().map_background;
         egui::CentralPanel::default()

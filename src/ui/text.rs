@@ -166,6 +166,13 @@ pub const DRIVE: &str = "Drive";
 pub const RESCAN: &str = "Rescan";
 pub const STOP: &str = "Stop";
 pub const ACCOUNTING_NOTE: &str = "Apparent size · counted per name · not recoverable space";
+/// Title and activator of the one window that holds the whole status text.
+pub const STATUS_DETAILS: &str = "Status details";
+pub const STATUS_DETAILS_ACTION: &str = "Details";
+pub const SHOW_REPORT: &str = "Show report";
+pub const HIDE_REPORT: &str = "Hide report";
+pub const STATUS_DETAILS_HELP: &str = "PgUp / PgDn to scroll · Esc to close";
+const BRIEF_ERROR_CHARS: usize = 40;
 pub const READY: &str = "Ready";
 pub const SHELL_MISSING: &str = "This item no longer exists. Rescan to refresh.";
 pub const SHELL_CHANGED: &str = "The shell may have changed this item. Rescan to refresh.";
@@ -622,6 +629,36 @@ pub fn master_status(
         seconds / 60,
         seconds % 60
     )
+}
+
+/// `text` cut at a character boundary with an ellipsis, so a bounded summary stays bounded.
+fn clip(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((at, _)) => format!("{}{ELLIPSIS}", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+/// Keep hover to one line. The bar already shows the counts and elapsed time. A scan failure
+/// leads, then a layout failure, then the state the bar itself shows.
+pub fn status_details_brief(
+    master: &str,
+    error: Option<&str>,
+    layout_error: Option<&str>,
+) -> String {
+    let message = [error, layout_error]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|message| !message.is_empty())
+        .unwrap_or_else(|| master.split('·').next().unwrap_or_default().trim());
+    // Trailing spaces would otherwise sit between the first line and its ellipsis.
+    let first = message.lines().next().unwrap_or_default().trim_end();
+    let mut brief = clip(first, BRIEF_ERROR_CHARS);
+    if first.len() < message.len() && !brief.ends_with(ELLIPSIS) {
+        brief.push_str(ELLIPSIS);
+    }
+    format!("{brief} · {STATUS_DETAILS_ACTION}")
 }
 
 pub fn selection(path: &str, bytes: u64, unknown: bool, metric: SizeMetric, opens: bool) -> String {
@@ -1143,6 +1180,50 @@ mod tests {
                 })
             ),
             "Sample / media / 2024 · 4 grouped items"
+        );
+    }
+
+    #[test]
+    fn status_hover_keeps_one_short_line_and_prioritizes_errors() {
+        assert_eq!(
+            status_details_brief("Ready · 4 entries", None, None),
+            "Ready · Details"
+        );
+        let short = status_details_brief("Ready", Some("Scan failed: error 5\nMore details"), None);
+        assert_eq!(short, "Scan failed: error 5… · Details");
+        assert_eq!(
+            status_details_brief("Ready", Some("   "), None),
+            "Ready · Details"
+        );
+        // A long message is cut at a character boundary and marked, never the whole detail.
+        let noisy = "ñ".repeat(BRIEF_ERROR_CHARS + 40);
+        let brief = status_details_brief("Ready", Some(&noisy), None);
+        assert_eq!(
+            brief,
+            format!("{}… · Details", "ñ".repeat(BRIEF_ERROR_CHARS))
+        );
+        // A layout failure the bar reports in its detail also leads over the state the bar
+        // already shows, and an empty scan error hands that lead on instead of hiding it.
+        assert_eq!(
+            status_details_brief("Ready · 4 entries", None, Some("Cannot lay out this map")),
+            "Cannot lay out this map · Details"
+        );
+        assert_eq!(
+            status_details_brief(
+                "Ready",
+                Some("Scan failed"),
+                Some("Cannot lay out this map")
+            ),
+            "Scan failed · Details"
+        );
+        assert_eq!(
+            status_details_brief("Ready", Some("  "), Some("Cannot lay out this map")),
+            "Cannot lay out this map · Details"
+        );
+        // The first line's trailing spaces never sit between the line and its ellipsis.
+        assert_eq!(
+            status_details_brief("Ready", Some("Scan failed: error 5   \nMore details"), None),
+            "Scan failed: error 5… · Details"
         );
     }
 }

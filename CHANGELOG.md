@@ -19,3 +19,4 @@ under Unreleased; each version section will be added with its `YYYY-MM-DD` date 
 ### Changed
 
 - Stop promising "Click to unfold" on the drawn root and in flat or grouped views, which answer no such click
+- Move full status details from the status hover to a Status details window opened via Details, starting with a compact summary and expanding to a scrollable report, with Escape leaving the expression field if focused, then closing Status details, then closing unfolded folders, and finally cancelling
