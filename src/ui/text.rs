@@ -661,6 +661,48 @@ pub fn status_details_brief(
     format!("{brief} · {STATUS_DETAILS_ACTION}")
 }
 
+/// Rows that every report repeats without saying anything about the scan it describes. They are
+/// dropped while still whole, because the accounting note carries separators of its own.
+const REPORT_FILLER: [&str; 3] = [
+    ACCOUNTING_NOTE,
+    "Each listed name counts; can exceed disk capacity",
+    "Not a complete disk partition",
+];
+/// Tail of the composition sentence that `composition_status` appends after its difference.
+const REPORT_FILLER_PREFIX: &str = "The map counts each listed name. Map + free + reserve";
+
+fn is_report_filler(row: &str) -> bool {
+    REPORT_FILLER.contains(&row) || row.starts_with(REPORT_FILLER_PREFIX)
+}
+
+/// The detail as rows to read one datum at a time.
+///
+/// The bar chains its sentences with ` | ` and ` · ` so the report stays one text for the
+/// accessible label. The window splits them back apart, so each row carries one figure, one count
+/// or one note instead of a paragraph that chains several of them.
+pub fn detail_rows(detail: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    for (index, line) in detail.lines().enumerate() {
+        // The bar already shows its own line, with the count, the size and the elapsed time, so
+        // repeating it here only adds a duplicate figure the reader has to skip.
+        if index == 0 && line.contains(" entries seen ") && line.contains(" elapsed") {
+            continue;
+        }
+        if is_report_filler(line.trim()) {
+            continue;
+        }
+        for field in line.split(" | ") {
+            for row in field.split(" · ") {
+                let row = row.trim();
+                if !row.is_empty() && !is_report_filler(row) {
+                    rows.push(row.to_owned());
+                }
+            }
+        }
+    }
+    rows
+}
+
 pub fn selection(path: &str, bytes: u64, unknown: bool, metric: SizeMetric, opens: bool) -> String {
     format!(
         "Selected: {path} · Apparent size: {} {}{}",
@@ -1225,5 +1267,65 @@ mod tests {
             status_details_brief("Ready", Some("Scan failed: error 5   \nMore details"), None),
             "Scan failed: error 5… · Details"
         );
+    }
+
+    #[test]
+    fn detail_rows_read_the_report_one_datum_at_a_time() {
+        // A detail shaped by the same producers the bar uses: the master line, the accounting
+        // note, the status sentence, the scan report, the composition sentence and a rescan
+        // reason.
+        let detail = format!(
+            "Finished  ·  2 entries seen  ·  Apparent size (map): 878.9 KiB logical  ·  0:01 elapsed\n\
+             {ACCOUNTING_NOTE}\n\
+             Finished | Fixture | 2 files | Apparent size (map): 878.9 KiB logical | 878.9 KiB unique per identity | Each listed name counts; can exceed disk capacity | Complete: 0 unknown logical sizes, 0 inaccessible, 0 partial | Identity: 0 files without ID, 0 conflicting IDs | 0 protocol diagnostics\n\
+             Fallback directories: 2 (last: Not opened: cloud tag or recall attributes) | Reparse skips: 0 | Cloud/recall skips: 1 | Invalid names: 0 | Pending-memory limit hits: 0 | Max queue depth: 4 | Max local stack depth: 4 | Cancellation wakeups: 2\n\
+             Estimated difference (not drawn): before −1.0 KiB, after 2.0 KiB · Uses unique allocated bytes: 900.0 KiB · Repeated hard-link names (apparent − unique): 0 B · Not a complete disk partition · The map counts each listed name. Map + free + reserve + estimated difference can exceed disk capacity by these repeated-name bytes.\n\
+             Full rescan: this append-only index has no transactional subtree replacement; identity charges and corrections cannot be merged safely."
+        );
+        let rows = detail_rows(&detail);
+        assert_eq!(
+            rows,
+            [
+                "Finished",
+                "Fixture",
+                "2 files",
+                "Apparent size (map): 878.9 KiB logical",
+                "878.9 KiB unique per identity",
+                "Complete: 0 unknown logical sizes, 0 inaccessible, 0 partial",
+                "Identity: 0 files without ID, 0 conflicting IDs",
+                "0 protocol diagnostics",
+                "Fallback directories: 2 (last: Not opened: cloud tag or recall attributes)",
+                "Reparse skips: 0",
+                "Cloud/recall skips: 1",
+                "Invalid names: 0",
+                "Pending-memory limit hits: 0",
+                "Max queue depth: 4",
+                "Max local stack depth: 4",
+                "Cancellation wakeups: 2",
+                "Estimated difference (not drawn): before −1.0 KiB, after 2.0 KiB",
+                "Uses unique allocated bytes: 900.0 KiB",
+                "Repeated hard-link names (apparent − unique): 0 B",
+                "Full rescan: this append-only index has no transactional subtree replacement; identity charges and corrections cannot be merged safely.",
+            ]
+        );
+        // No filler reaches a row, and the accounting note never leaves its fragments behind.
+        assert!(!rows.iter().any(|row| row.is_empty()));
+        assert!(!rows.iter().any(|row| row == ACCOUNTING_NOTE));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row == "Each listed name counts; can exceed disk capacity")
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row == "Not a complete disk partition")
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.starts_with("The map counts each listed name"))
+        );
+        assert!(!rows.iter().any(|row| row.contains("counted per name")));
     }
 }

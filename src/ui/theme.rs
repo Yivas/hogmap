@@ -86,6 +86,9 @@ pub struct Palette {
     /// two-tone ring cannot be mistaken for a state mark or for the selection.
     pub focus: Color32,
     pub focus_backing: Color32,
+    /// The groove of a persistent scroll bar, drawn on a window: a quiet step away from the
+    /// window fill, under a thumb that carries the contrast.
+    pub scroll_track: Color32,
 }
 
 const fn tone(fill: Color32, text: Color32, mark: Option<Color32>) -> Tone {
@@ -203,6 +206,7 @@ const DARK: Palette = Palette {
     selection: rgb(0xA9D6FF),
     focus: rgb(0xFFD45C),
     focus_backing: rgb(0x0F1114),
+    scroll_track: rgb(0x14171B),
 };
 
 const LIGHT_STATE_MARK: Color32 = rgb(0x2E2418);
@@ -213,7 +217,9 @@ const LIGHT: Palette = Palette {
     secondary_text: rgb(0x535D68),
     separator: rgb(0xB6BFC8),
     icon: rgb(0x263645),
-    disabled_icon: rgb(0x8A929D),
+    // Painted inside a disabled `Ui`, so egui fades it once more by `disabled_alpha`: this value
+    // lands near 4.7:1 on `chrome` after that fade, against 11:1 for the enabled `icon`.
+    disabled_icon: rgb(0x344050),
     accent: rgb(0x245F88),
     tool_hover: rgb(0xDEE6ED),
     tool_pressed: rgb(0xC4D4E2),
@@ -292,6 +298,8 @@ const LIGHT: Palette = Palette {
     selection: rgb(0x0D3B7A),
     focus: Color32::BLACK,
     focus_backing: Color32::WHITE,
+    // egui's own track colour is white here, which disappears on the near-white window.
+    scroll_track: rgb(0xD9DEE4),
 };
 
 impl Palette {
@@ -397,6 +405,48 @@ pub fn apply(context: &egui::Context, theme: Theme) {
     });
 }
 
+/// Width of the persistent scroll bar, at rest and under the pointer alike.
+const SCROLL_BAR_WIDTH: f32 = 8.0;
+/// Kept between the scrolled text and the bar, so the bar never covers the end of a row.
+const SCROLL_BAR_GAP: f32 = 4.0;
+/// The thumb at rest. Full strength is kept for the pointer on the bar, so the two states differ.
+const SCROLL_THUMB_OPACITY: f32 = 0.7;
+
+/// Gives the scroll areas `ui` shows from here on a bar that stays drawn wherever the pointer is,
+/// for a view that has to show that its text continues. egui 0.35 defaults to
+/// `ScrollStyle::floating()`, whose track and thumb are fully transparent until the pointer
+/// enters the area and only 2 points wide until it reaches the bar, so
+/// `ScrollBarVisibility::AlwaysVisible` alone reserves a bar and paints nothing.
+///
+/// egui has no colours of its own for the bar: the track is `extreme_bg_color`, which this sets
+/// for `ui` alone because text fields share it, and with `foreground_color` the thumb is the
+/// widget text colour, `#E6E8EB` in the dark theme and grey 60 in the light one. At
+/// `SCROLL_THUMB_OPACITY` over `Palette::scroll_track` the thumb lands on `#A7A9AD` and
+/// `#6B6D6E`, both above 3:1 against the track and against the window fill around it.
+pub fn persistent_scroll_bar(ui: &mut egui::Ui) {
+    ui.spacing_mut().scroll = persistent_scroll_style();
+    ui.visuals_mut().extreme_bg_color = Theme::current(ui.ctx()).palette().scroll_track;
+}
+
+/// The bar keeps floating rather than `solid()` because only a floating bar accepts an opacity;
+/// its width is reserved all the same, so it sits beside the text and not over it.
+fn persistent_scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        floating: true,
+        bar_width: SCROLL_BAR_WIDTH,
+        floating_width: SCROLL_BAR_WIDTH,
+        floating_allocated_width: SCROLL_BAR_WIDTH + SCROLL_BAR_GAP,
+        foreground_color: true,
+        dormant_background_opacity: 1.0,
+        active_background_opacity: 1.0,
+        interact_background_opacity: 1.0,
+        dormant_handle_opacity: SCROLL_THUMB_OPACITY,
+        active_handle_opacity: SCROLL_THUMB_OPACITY,
+        interact_handle_opacity: 1.0,
+        ..egui::style::ScrollStyle::floating()
+    }
+}
+
 fn dark_visuals() -> egui::Visuals {
     let mut visuals = egui::Visuals::dark();
     let raised = rgb(0x24282E);
@@ -460,6 +510,14 @@ fn light_visuals() -> egui::Visuals {
     // egui derives hint text from translucent body text, about 3:1 on white; set an AA colour.
     visuals.weak_text_color = Some(rgb(0x5F6368));
     visuals.error_fg_color = rgb(0x961919);
+    // egui fades everything in a disabled `Ui` by this factor. Its default 0.5 left disabled menu
+    // items near 2.6:1 on the light surfaces; 0.75 keeps them above 4.5:1 while enabled text
+    // still has about twice their contrast.
+    visuals.disabled_alpha = 0.75;
+    // Selected menu items. egui's pale default put 5:1 text on a fill only 1.5:1 from the menu;
+    // these give 7:1 text on a fill 2:1 from the menu, the same separation as the dark theme.
+    visuals.selection.bg_fill = rgb(0x74B5EA);
+    visuals.selection.stroke = Stroke::new(1.0, rgb(0x06243D));
     visuals
 }
 
@@ -498,6 +556,21 @@ mod tests {
     /// than the structure. There is no WCAG number for this; the band is the design choice.
     const SEAM_MINIMUM: f32 = 1.35;
     const SEAM_MAXIMUM: f32 = 2.0;
+    /// A selected menu item's fill against the menu behind it. The label carries the text
+    /// contrast; this only keeps the fill from fading into the menu. A design choice, not WCAG.
+    const SELECTED_FILL_MINIMUM: f32 = 2.0;
+    /// Enabled controls keep at least this many times the contrast of their disabled form, so
+    /// raising disabled contrast never makes the two states read alike.
+    const DISABLED_STEP: f32 = 1.5;
+    /// A scroll track against the window around it. The thumb carries the contrast; the track
+    /// only has to read as the groove the thumb travels in. A design choice, not WCAG.
+    const TRACK_MINIMUM: f32 = 1.2;
+
+    /// What egui shows for `color` inside a disabled `Ui`: the painter multiplies the colour by
+    /// `disabled_alpha` and the result blends over `background` in gamma space.
+    fn disabled(visuals: &egui::Visuals, color: Color32, background: Color32) -> Color32 {
+        background.blend(color.gamma_multiply(visuals.disabled_alpha()))
+    }
 
     /// Every marked tone uses the same state-mark colour, so one of them stands for all.
     fn state_mark(palette: &Palette) -> Color32 {
@@ -763,6 +836,161 @@ mod tests {
                 println!("{theme:?} icon {name}: {ratio:.2}:1");
                 assert!(ratio >= TEXT_MINIMUM, "{theme:?} icon {name}: {ratio:.2}");
             }
+        }
+    }
+
+    /// Light theme only: the dark theme keeps egui's default fade and its own `disabled_icon`.
+    #[test]
+    fn light_disabled_controls_stay_readable_and_weaker_than_enabled_ones() {
+        let visuals = Theme::Light.visuals();
+        let palette = Theme::Light.palette();
+        let text = visuals.widgets.inactive.text_color();
+        let button = visuals.widgets.inactive.weak_bg_fill;
+        let mut cases = Vec::new();
+        for (surface_name, surface) in [
+            ("menu", visuals.window_fill()),
+            ("panel", visuals.panel_fill),
+        ] {
+            // Menu items and checkbox labels sit directly on the surface.
+            cases.push((
+                "label",
+                surface_name,
+                disabled(&visuals, text, surface),
+                surface,
+                contrast_ratio(text, surface),
+            ));
+            // A framed button fades its own fill as well as its label.
+            let fill = disabled(&visuals, button, surface);
+            cases.push((
+                "button",
+                surface_name,
+                disabled(&visuals, text, fill),
+                fill,
+                contrast_ratio(text, button),
+            ));
+        }
+        // Toolbar icons and captions use `disabled_icon` inside a disabled `Ui`.
+        cases.push((
+            "toolbar",
+            "chrome",
+            disabled(&visuals, palette.disabled_icon, palette.chrome),
+            palette.chrome,
+            contrast_ratio(palette.icon, palette.chrome),
+        ));
+        for (name, surface_name, foreground, background, enabled) in cases {
+            let ratio = contrast_ratio(foreground, background);
+            println!(
+                "Light disabled {name} on {surface_name}: {ratio:.2}:1, enabled {enabled:.2}:1"
+            );
+            assert!(
+                ratio >= TEXT_MINIMUM,
+                "{name} on {surface_name}: {ratio:.2}"
+            );
+            assert!(
+                ratio * DISABLED_STEP <= enabled,
+                "{name} on {surface_name}: disabled {ratio:.2}, enabled {enabled:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_menu_items_are_legible_and_stand_out_from_the_menu() {
+        for theme in THEMES {
+            let visuals = theme.visuals();
+            let fill = visuals.selection.bg_fill;
+            let text = contrast_ratio(visuals.selection.stroke.color, fill);
+            let separation = contrast_ratio(fill, visuals.window_fill());
+            println!("{theme:?} selected item: text {text:.2}:1, fill {separation:.2}:1");
+            assert!(text >= TEXT_MINIMUM, "{theme:?}: {text:.2}");
+            assert!(
+                separation >= SELECTED_FILL_MINIMUM,
+                "{theme:?}: {separation:.2}"
+            );
+        }
+    }
+
+    /// The bar is painted as egui paints it: an opaque track, then the thumb in the widget's text
+    /// colour at the state's opacity, blended in gamma space.
+    #[test]
+    fn the_persistent_scroll_bar_is_drawn_at_rest_and_its_thumb_stands_out() {
+        let scroll = persistent_scroll_style();
+        // Only a floating bar reads these opacities; at egui's default of zero it is invisible
+        // until the pointer enters the area.
+        assert!(scroll.floating && scroll.foreground_color);
+        assert!(scroll.dormant_background_opacity >= 1.0);
+        assert!(scroll.active_background_opacity >= 1.0);
+        assert!(scroll.interact_background_opacity >= 1.0);
+        // Clearly wider than egui's 2-point resting bar, and steady under the pointer.
+        assert!(scroll.floating_width >= 6.0);
+        assert!((scroll.bar_width - scroll.floating_width).abs() < f32::EPSILON);
+        // The bar has room of its own, so it never covers the text it scrolls.
+        assert!(scroll.allocated_width() > scroll.bar_width);
+        for theme in THEMES {
+            let visuals = theme.visuals();
+            let widgets = &visuals.widgets;
+            let track = theme.palette().scroll_track;
+            let groove = contrast_ratio(track, visuals.window_fill());
+            println!("{theme:?} scroll track {track:?} on window: {groove:.2}:1");
+            assert!(groove >= TRACK_MINIMUM, "{theme:?} track: {groove:.2}");
+            for (state, color, opacity) in [
+                (
+                    "rest",
+                    widgets.inactive.fg_stroke.color,
+                    scroll.dormant_handle_opacity,
+                ),
+                (
+                    "pointer in the report",
+                    widgets.inactive.fg_stroke.color,
+                    scroll.active_handle_opacity,
+                ),
+                (
+                    "pointer on the thumb",
+                    widgets.hovered.fg_stroke.color,
+                    scroll.interact_handle_opacity,
+                ),
+                (
+                    "dragged",
+                    widgets.active.fg_stroke.color,
+                    scroll.interact_handle_opacity,
+                ),
+            ] {
+                let thumb = track.blend(color.gamma_multiply(opacity));
+                for (name, background) in [("track", track), ("window", visuals.window_fill())] {
+                    let ratio = contrast_ratio(thumb, background);
+                    println!("{theme:?} scroll thumb {thumb:?} at {state} on {name}: {ratio:.2}:1");
+                    assert!(
+                        ratio >= GRAPHIC_MINIMUM,
+                        "{theme:?} thumb at {state} on {name}: {ratio:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_persistent_scroll_bar_restyles_only_the_ui_it_is_given() {
+        for theme in THEMES {
+            let context = egui::Context::default();
+            apply(&context, theme);
+            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                let shared = ui.visuals().extreme_bg_color;
+                ui.scope(|ui| {
+                    persistent_scroll_bar(ui);
+                    assert_eq!(ui.spacing().scroll, persistent_scroll_style());
+                    assert_eq!(
+                        ui.visuals().extreme_bg_color,
+                        theme.palette().scroll_track,
+                        "{theme:?}"
+                    );
+                });
+                // Text fields outside that `Ui` keep the background the theme gave them.
+                assert_eq!(ui.visuals().extreme_bg_color, shared, "{theme:?}");
+                assert_eq!(
+                    ui.ctx().global_style().visuals.extreme_bg_color,
+                    shared,
+                    "{theme:?}"
+                );
+            });
         }
     }
 

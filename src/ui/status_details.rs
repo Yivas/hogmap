@@ -30,6 +30,8 @@ pub(super) struct StatusDetails {
     open: bool,
     activator_top: f32,
     expanded: bool,
+    /// The text the open report exposes: the rows it paints, never the raw detail.
+    report: String,
     /// Focus the disclosure on open and the report when it expands.
     focus: bool,
     /// Restore keyboard focus after closing the window.
@@ -124,24 +126,50 @@ impl StatusDetails {
                     return;
                 }
                 let detail = status.detail.as_str();
+                let rows = text::detail_rows(detail);
+                // `AlwaysVisible` only reserves the bar: egui's default style keeps it transparent
+                // until the pointer enters the report, so the theme's persistent bar paints it.
+                super::theme::persistent_scroll_bar(ui);
                 let report = egui::ScrollArea::vertical()
                     .id_salt("status-details-text")
                     .max_height(max_height)
                     .auto_shrink([false, true])
+                    // The window is small and the report is long: the bar has to show that the
+                    // text continues instead of leaving clipped lines with no affordance.
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     // Repeated page keys should not queue animations.
                     .animated(false)
                     .show(ui, |ui| {
-                        // Label normally underlines every focused line. Paint the same layout
-                        // with one focus indicator around the visible part of the report.
-                        let (pos, galley, content) = egui::Label::new(detail)
-                            .wrap()
-                            .selectable(false)
-                            .sense(egui::Sense::click())
-                            .layout_in_ui(ui);
+                        // An empty report has nothing to focus or to page.
+                        if rows.is_empty() {
+                            return false;
+                        }
+                        // One datum per row: every row is laid out and painted on its own, so the
+                        // report never depends on one galley holding all of it. Painting the
+                        // galleys here also keeps the report one accessible label instead of one
+                        // node per row.
+                        let mut rows_rect = egui::Rect::NOTHING;
+                        for row in &rows {
+                            let (pos, galley, laid_out) = egui::Label::new(row.as_str())
+                                .wrap()
+                                .selectable(false)
+                                .layout_in_ui(ui);
+                            ui.painter().galley(pos, galley, ui.visuals().text_color());
+                            rows_rect = rows_rect.union(laid_out.rect);
+                        }
+                        // The rows are plain text, so the report as a whole is the one focusable
+                        // region: the focus, the paging keys and the ring belong to it, never to
+                        // a single row.
+                        let content = ui.interact(
+                            rows_rect,
+                            ui.id().with("status-details-report"),
+                            egui::Sense::click(),
+                        );
+                        let report_text = rows.join("\n");
+                        self.report = report_text.clone();
                         content.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, detail)
+                            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &report_text)
                         });
-                        ui.painter().galley(pos, galley, ui.visuals().text_color());
                         if content.clicked() {
                             content.request_focus();
                         }
@@ -350,17 +378,17 @@ mod tests {
         )
     }
 
-    /// Where the window paints the status text, and the text itself. The text is one galley, so
-    /// its clipped shape is what the map window shows of it.
-    fn detail_shapes<'a>(
+    /// The one text shape painted with `text` verbatim. The report is painted row by row, so no
+    /// single shape ever carries the whole detail.
+    fn text_shapes<'a>(
         output: &'a egui::FullOutput,
-        detail: &str,
+        text: &str,
     ) -> Vec<&'a egui::epaint::ClippedShape> {
         output
             .shapes
             .iter()
             .filter(|shape| match &shape.shape {
-                egui::Shape::Text(text) => text.galley.job.text == detail,
+                egui::Shape::Text(painted) => painted.galley.job.text == text,
                 _ => false,
             })
             .collect()
@@ -368,7 +396,7 @@ mod tests {
 
     /// The screen rectangle of the one text shape painted with `text` verbatim.
     fn text_rect(output: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
-        let shapes = detail_shapes(output, text);
+        let shapes = text_shapes(output, text);
         assert!(shapes.len() <= 1, "{text} is painted once");
         shapes.first().and_then(|shape| match &shape.shape {
             egui::Shape::Text(text) => {
@@ -378,24 +406,66 @@ mod tests {
         })
     }
 
-    fn detail_position(output: &egui::FullOutput, detail: &str) -> f32 {
-        let shapes = detail_shapes(output, detail);
-        assert_eq!(
-            shapes.len(),
-            1,
-            "the detail is painted once, by the window itself"
-        );
-        match &shapes[0].shape {
-            egui::Shape::Text(text) => text.pos.y,
-            _ => unreachable!(),
-        }
+    /// The shapes the window paints for the report's rows, in painting order. A row of the report
+    /// is a text of its own inside the window, never part of one galley with the whole detail.
+    fn report_shapes<'a>(
+        context: &egui::Context,
+        output: &'a egui::FullOutput,
+        rows: &[String],
+    ) -> Vec<&'a egui::epaint::ClippedShape> {
+        let Some(window) =
+            context.memory(|memory| memory.area_rect(egui::Id::new("status-details")))
+        else {
+            return Vec::new();
+        };
+        output
+            .shapes
+            .iter()
+            .filter(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    window.contains_rect(shape.clip_rect)
+                        && rows.iter().any(|row| *row == text.galley.job.text)
+                }
+                _ => false,
+            })
+            .collect()
     }
 
-    fn detail_top_left(output: &egui::FullOutput, detail: &str) -> egui::Pos2 {
-        match &detail_shapes(output, detail)[0].shape {
-            egui::Shape::Text(text) => text.pos,
-            _ => unreachable!(),
-        }
+    /// Top-left of the highest row the window painted: every row moves together when the report
+    /// scrolls.
+    fn report_origin(
+        context: &egui::Context,
+        output: &egui::FullOutput,
+        rows: &[String],
+    ) -> Option<egui::Pos2> {
+        report_shapes(context, output, rows)
+            .into_iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.pos),
+                _ => None,
+            })
+            .min_by(|left, right| left.y.total_cmp(&right.y))
+    }
+
+    /// Where the report starts, and the rows themselves as one block of text.
+    fn report_top(context: &egui::Context, output: &egui::FullOutput, rows: &[String]) -> f32 {
+        report_origin(context, output, rows).map_or(f32::INFINITY, |origin| origin.y)
+    }
+
+    /// The rows as one block, with the clip the window gives them.
+    fn report_content(
+        context: &egui::Context,
+        output: &egui::FullOutput,
+        rows: &[String],
+    ) -> (egui::Rect, egui::Rect) {
+        let shapes = report_shapes(context, output, rows);
+        let content = shapes.iter().fold(egui::Rect::NOTHING, |content, shape| {
+            content.union(shape.shape.visual_bounding_rect())
+        });
+        let clip = shapes
+            .first()
+            .map_or(egui::Rect::ZERO, |shape| shape.clip_rect);
+        (content, clip)
     }
 
     #[test]
@@ -436,7 +506,13 @@ mod tests {
         let mut output = frame(&context, &mut app, Vec::new());
         assert!(app.status_details.is_open(), "the click opened the window");
         let detail = app.status_cache.as_ref().unwrap().detail.clone();
-        assert!(detail_shapes(&output, &detail).is_empty());
+        let rows = text::detail_rows(&detail);
+        assert!(
+            rows.len() > 6,
+            "the report carries rows of its own: {}",
+            rows.len()
+        );
+        assert!(report_shapes(&context, &output, &rows).is_empty());
         frame(&context, &mut app, Vec::new());
         let compact = context.memory(|memory| memory.area_rect(egui::Id::new("status-details")));
         let compact = compact.unwrap();
@@ -447,52 +523,60 @@ mod tests {
         assert!(compact.bottom() < activator.top());
         frame(&context, &mut app, vec![key(Key::Enter)]);
         output = frame(&context, &mut app, Vec::new());
-        let painted = detail_position(&output, &detail);
+        let painted = report_top(&context, &output, &rows);
         assert!(
             painted > 0.0 && painted < SIZE.y,
-            "the detail is on screen: {painted}"
+            "the rows are on screen: {painted}"
         );
+        let origin =
+            report_origin(&context, &output, &rows).expect("the expanded window paints its rows");
         assert!(
-            viewport.contains(detail_top_left(&output, &detail)),
+            viewport.contains(origin),
             "the window is bounded to the viewport"
         );
         assert!(
-            viewport.contains_rect(detail_shapes(&output, &detail)[0].clip_rect),
-            "the window clips its text to the viewport"
+            report_shapes(&context, &output, &rows)
+                .iter()
+                .all(|shape| viewport.contains_rect(shape.clip_rect)),
+            "the window clips its rows to the viewport"
         );
 
-        // The window took the focus when it opened, so PageDown pages the text with no click
-        // first: the keyboard reaches the detail as soon as it is shown.
+        // The window took the focus when it opened, so PageDown pages the rows with no click
+        // first: the keyboard reaches the report as soon as it is shown.
         let _ = frame(&context, &mut app, Vec::new());
         let settled_output = frame(&context, &mut app, Vec::new());
-        let shape = detail_shapes(&settled_output, &detail)[0];
+        let (content, clip) = report_content(&context, &settled_output, &rows);
         assert!(
-            shape.shape.visual_bounding_rect().height() > shape.clip_rect.height(),
-            "the settled text must overflow before testing paging"
+            content.height() > clip.height(),
+            "the settled report must overflow before testing paging: {content:?} in {clip:?}"
         );
         let window = context.memory(|memory| memory.area_rect(egui::Id::new("status-details")));
         let window = window.unwrap();
         assert!(window.bottom() < activator.top());
         assert!(window.height() > compact.height() && window.height() <= 290.0);
-        let egui::Shape::Text(report) = &shape.shape else {
+        let shape = report_shapes(&context, &settled_output, &rows)[0];
+        let egui::Shape::Text(row) = &shape.shape else {
             unreachable!()
         };
-        assert!(report.underline.is_empty());
-        let before_paging = detail_position(&settled_output, &detail);
+        assert!(row.underline.is_empty());
+        let before_paging = report_top(&context, &settled_output, &rows);
         frame(&context, &mut app, vec![key(Key::PageDown)]);
         output = frame(&context, &mut app, Vec::new());
-        let paged = detail_position(&output, &detail);
+        let paged = report_top(&context, &output, &rows);
         assert!(
             paged < before_paging - 1.0,
-            "PageDown paged the text: {before_paging} -> {paged}"
+            "PageDown paged the rows: {before_paging} -> {paged}"
         );
         // PageUp is the way back.
         frame(&context, &mut app, vec![key(Key::PageUp)]);
-        let returned = detail_position(&frame(&context, &mut app, Vec::new()), &detail);
+        output = frame(&context, &mut app, Vec::new());
+        let returned = report_top(&context, &output, &rows);
         assert!(returned > paged, "PageUp paged back: {paged} -> {returned}");
 
-        // The mouse wheel scrolls it like any other view, with the pointer over the text.
-        let pointer = detail_shapes(&output, &detail)[0].clip_rect.center();
+        // The mouse wheel scrolls it like any other view, with the pointer over the rows.
+        let pointer = report_shapes(&context, &output, &rows)[0]
+            .clip_rect
+            .center();
         for _ in 0..8 {
             output = frame(
                 &context,
@@ -508,16 +592,11 @@ mod tests {
                 ],
             );
         }
-        let wheeled = detail_position(&output, &detail);
-        let shape = detail_shapes(&output, &detail)[0];
-        let content = match &shape.shape {
-            egui::Shape::Text(text) => text.galley.size().y,
-            _ => unreachable!(),
-        };
+        let wheeled = report_top(&context, &output, &rows);
+        let (content, clip) = report_content(&context, &output, &rows);
         assert!(
             wheeled < returned - 1.0,
-            "the wheel scrolled the text up: {returned} -> {wheeled}; content {content} in {:?}",
-            shape.clip_rect
+            "the wheel scrolled the rows up: {returned} -> {wheeled}; report {content:?} in {clip:?}"
         );
 
         // Escape closes the window and leaves the scan, the unfolded folders and the map alone.
@@ -525,8 +604,8 @@ mod tests {
         output = frame(&context, &mut app, vec![key(Key::Escape)]);
         assert!(!app.status_details.is_open(), "Escape closed the window");
         assert!(
-            detail_shapes(&output, &detail).is_empty(),
-            "the closed window paints no detail"
+            report_shapes(&context, &output, &rows).is_empty(),
+            "the closed window paints no row"
         );
         assert!(!app.cancelled, "Escape did not cancel the scan");
         assert_eq!(app.reducer.terminal(), terminal);
@@ -544,14 +623,30 @@ mod tests {
             app.status_details.is_open(),
             "Enter on the focused activator reopened the window"
         );
-        assert!(detail_shapes(&output, &detail).is_empty());
+        assert!(
+            report_shapes(&context, &output, &rows).is_empty(),
+            "a collapsed window paints no row"
+        );
         let output = frame(&context, &mut app, Vec::new());
         let show = button_rect(&output, text::SHOW_REPORT);
         for pressed in [true, false] {
             frame(&context, &mut app, click(show.center(), pressed));
         }
         let output = frame(&context, &mut app, Vec::new());
-        assert_eq!(detail_shapes(&output, &detail).len(), 1);
+        assert_eq!(
+            report_shapes(&context, &output, &rows).len(),
+            rows.len(),
+            "the window paints one text per row"
+        );
+        assert!(
+            text_shapes(&output, &detail).is_empty(),
+            "the report is never one galley"
+        );
+        // The report exposes exactly the rows it paints, so the accounting note and the bar's line
+        // stay out of this surface instead of coming back through its accessible label.
+        assert!(!app.status_details.report.contains(text::ACCOUNTING_NOTE));
+        assert!(!app.status_details.report.contains(" entries seen "));
+        assert!(app.status_details.report.contains("Fallback directories"));
     }
 
     #[test]
@@ -789,6 +884,7 @@ mod tests {
             "the activator opened the window"
         );
         let detail = app.status_cache.as_ref().unwrap().detail.clone();
+        let rows = text::detail_rows(&detail);
 
         // The × of the title bar is the other way out of the window, so it has to return the
         // focus exactly as Escape does.
@@ -804,8 +900,8 @@ mod tests {
         let output = frame(&context, &mut app, Vec::new());
         assert!(!app.status_details.is_open(), "the × closed the window");
         assert!(
-            detail_shapes(&output, &detail).is_empty(),
-            "the closed window paints no detail"
+            report_shapes(&context, &output, &rows).is_empty(),
+            "the closed window paints no row"
         );
 
         // The focus came back to the activator, so Enter reopens the window without a mouse.
@@ -815,6 +911,6 @@ mod tests {
             app.status_details.is_open(),
             "Enter on the focused activator reopened the window"
         );
-        assert!(detail_shapes(&output, &detail).is_empty());
+        assert!(report_shapes(&context, &output, &rows).is_empty());
     }
 }
